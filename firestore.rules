@@ -1,0 +1,225 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — VaultBrief (Zero-Leak Hybrid Document Review Studio)
+// ===============================================================
+//
+// Authentication:
+//   - Firebase Anonymous Auth (request.auth != null).
+//   - No shared collections, no public reads, no admin/role escalation paths.
+//   - Parent document /users/{uid} is intentionally NOT created or accessible;
+//     {uid} serves strictly as a per-user ownership namespace for subcollections.
+//
+// Collection: users/{uid}/briefs/{briefId}
+// Document ID: Client-generated unique brief ID (1..128 chars, matches `id` field)
+// Operations:
+//   - read (get, list): Owner only (request.auth.uid == uid).
+//     Supports client queries such as orderBy('createdAt', 'desc') + limit(...).
+//   - create: Owner only, with strict schema & zero-PII-field enforcement.
+//   - update: Denied (saved briefs are immutable once persisted).
+//   - delete: Owner only (request.auth.uid == uid).
+//
+// Fields (SavedBriefRecord — ALL required, NO extraneous fields allowed;
+//         raw PII fields such as `extractedText`, `rawText`, `entities`, and
+//         `cloudPayloadSent` are strictly rejected by `hasOnlyAllowedFields`):
+//   - id: string (required, 1..128 chars, must equal {briefId}, immutable)
+//   - createdAt: number (required, > 0 and <= 9999999999999, epoch ms from Date.now(), immutable)
+//   - documentType: string (required, 1..120 chars) - e.g., "Freelance Contract"
+//   - riskScore: number (required, 0..100, must match brief.riskScore)
+//   - verdict: string (required, enum: 'SAFE_TO_SIGN' | 'REVIEW_CAREFULLY' | 'HIGH_RISK_NEGOTIATE',
+//              must match brief.verdict)
+//   - sanitizedText: string (required, 1..100000 chars) - token-redacted text only
+//   - piiRedactedCount: number (required, 0..10000) - count of redacted PII entities
+//   - brief: map (required, exact 8 keys — Omit<StrategyBriefResult, 'cloudPayloadSent'>):
+//       - riskScore: number (required, 0..100)
+//       - verdict: string (required, enum: 'SAFE_TO_SIGN' | 'REVIEW_CAREFULLY' | 'HIGH_RISK_NEGOTIATE')
+//       - executiveSummary: string (required, 0..10000 chars)
+//       - redFlags: list (required, 0..50 items; spot-validated RedFlagClause shape)
+//       - keyObligations: list (required, 0..50 items; spot-validated string <= 4000 chars)
+//       - negotiationPoints: list (required, 0..50 items; spot-validated string <= 4000 chars)
+//       - inferenceSource: string (required, enum: 'ON_DEVICE' | 'IN_CLOUD' | 'UNKNOWN')
+//       - latencyMs: number (required, 0..86400000)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user (Anonymous Auth included)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the {userId} namespace
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID field (if present) matches authenticated caller on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Validate required top-level fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate top-level document contains ONLY the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate top-level string field length bounds
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate an arbitrary string value length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate numeric value within inclusive range (also rejects NaN/Infinity)
+    function isNumberInRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    // Validate a list type and enforce maximum element count
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Validate a map contains exact allowed and required keys
+    function isStrictMap(mapData, exactKeys) {
+      return mapData is map &&
+        mapData.keys().hasOnly(exactKeys) &&
+        mapData.keys().hasAll(exactKeys);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidVerdict(verdict) {
+      return verdict is string &&
+        verdict in ['SAFE_TO_SIGN', 'REVIEW_CAREFULLY', 'HIGH_RISK_NEGOTIATE'];
+    }
+
+    function isValidInferenceSource(source) {
+      return source is string &&
+        source in ['ON_DEVICE', 'IN_CLOUD', 'UNKNOWN'];
+    }
+
+    function isValidRedFlag(flag) {
+      let requiredKeys = [
+        'title',
+        'severity',
+        'excerpt',
+        'riskExplanation',
+        'suggestedRewrite'
+      ];
+      return isStrictMap(flag, requiredKeys) &&
+        isValidString(flag.title, 0, 500) &&
+        flag.severity is string && flag.severity in ['HIGH', 'MEDIUM', 'LOW'] &&
+        isValidString(flag.excerpt, 0, 4000) &&
+        isValidString(flag.riskExplanation, 0, 4000) &&
+        isValidString(flag.suggestedRewrite, 0, 4000);
+    }
+
+    // Validate the nested `brief` map (strictly omits `cloudPayloadSent`)
+    function isValidBriefPayload(brief) {
+      let allowedBriefKeys = [
+        'riskScore',
+        'verdict',
+        'executiveSummary',
+        'redFlags',
+        'keyObligations',
+        'negotiationPoints',
+        'inferenceSource',
+        'latencyMs'
+      ];
+      return isStrictMap(brief, allowedBriefKeys) &&
+        isNumberInRange(brief.riskScore, 0, 100) &&
+        isValidVerdict(brief.verdict) &&
+        isValidString(brief.executiveSummary, 0, 10000) &&
+        isValidList(brief.redFlags, 50) &&
+        // Firestore CEL does not support loops; spot-check first element when non-empty
+        (brief.redFlags.size() == 0 || isValidRedFlag(brief.redFlags[0])) &&
+        isValidList(brief.keyObligations, 50) &&
+        (brief.keyObligations.size() == 0 || isValidString(brief.keyObligations[0], 0, 4000)) &&
+        isValidList(brief.negotiationPoints, 50) &&
+        (brief.negotiationPoints.size() == 0 || isValidString(brief.negotiationPoints[0], 0, 4000)) &&
+        isValidInferenceSource(brief.inferenceSource) &&
+        isNumberInRange(brief.latencyMs, 0, 86400000);
+    }
+
+    // Validate a complete SavedBriefRecord document
+    // Enforces exact key allowlist so raw PII fields (extractedText, rawText,
+    // entities, cloudPayloadSent, etc.) can never be persisted to Firestore.
+    function isValidBriefRecord(briefId, data) {
+      let allowedKeys = [
+        'id',
+        'createdAt',
+        'documentType',
+        'riskScore',
+        'verdict',
+        'sanitizedText',
+        'piiRedactedCount',
+        'brief'
+      ];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(allowedKeys) &&
+        uidUnchanged() &&
+        validStringLength('id', 1, 128) &&
+        data.id == briefId &&
+        data.createdAt is number && data.createdAt > 0 && data.createdAt <= 9999999999999 &&
+        validStringLength('documentType', 1, 120) &&
+        isNumberInRange(data.riskScore, 0, 100) &&
+        isValidVerdict(data.verdict) &&
+        validStringLength('sanitizedText', 1, 100000) &&
+        isNumberInRange(data.piiRedactedCount, 0, 10000) &&
+        isValidBriefPayload(data.brief) &&
+        // Ensure denormalized summary fields match nested brief payload
+        data.riskScore == data.brief.riskScore &&
+        data.verdict == data.brief.verdict;
+    }
+
+    // ===============================================================
+    // Default Deny All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // User Namespace & Sanitized Brief History
+    // ===============================================================
+    match /users/{uid} {
+      // Parent user profile document is unused; deny all direct access.
+      allow read, write: if false;
+
+      match /briefs/{briefId} {
+        // Owner-only get & list (supports orderBy('createdAt', 'desc') queries)
+        allow read: if isOwner(uid);
+
+        // Owner-only create with strict zero-PII schema validation
+        allow create: if isOwner(uid) &&
+          isValidBriefRecord(briefId, request.resource.data);
+
+        // Persisted briefs are immutable; updates are not permitted
+        allow update: if false;
+
+        // Owner-only delete
+        allow delete: if isOwner(uid);
+      }
+    }
+  }
+}
